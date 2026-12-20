@@ -114,7 +114,6 @@ use std::{
       atomic::{
          AtomicBool,
          AtomicPtr,
-         AtomicU32,
          Ordering,
       },
    },
@@ -204,13 +203,8 @@ static LIT: Mutex<Option<Vec<String>>> = Mutex::new(None);
 static LIGHTING: AtomicBool = AtomicBool::new(false);
 /// A highlight changed since the last flush, which then redraws.
 static LIT_CHANGED: AtomicBool = AtomicBool::new(false);
-/// Whether the workspace's body makes room on top, which needs the layout
-/// hook.
-static PADDING: AtomicBool = AtomicBool::new(false);
-/// Whether that hook is in.
+/// Whether the row's layout and paint hooks are installed.
 static PADS: AtomicBool = AtomicBool::new(false);
-/// The room on top and at the bottom in pixels, as `f32` bits.
-static ROOM: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
 static PUBLISHED: Mutex<Published> = Mutex::new(Published {
    read:     None,
    elements: None,
@@ -327,39 +321,13 @@ pub fn supported() -> bool {
    FOUND.get().is_some() && OFF.lock().unwrap_or_else(PoisonError::into_inner).is_none()
 }
 
-/// Has the layout hook go in at the next flush, for [`set_room`], or come out.
-pub fn pad_body(on: bool) {
-   PADDING.store(on, Ordering::Release);
-   crate::mana_theme::request_apply();
-}
-
-/// Whether [`set_room`] takes effect.
 pub fn pads_body() -> bool {
    PADS.load(Ordering::Acquire)
 }
 
-/// Leaves `room` pixels free at the top of the workspace's body, under the
-/// title bar, and at its bottom, from its next layout on.
-pub fn set_room(room: [f32; 2]) {
-   for (kept, px) in ROOM.iter().zip(room) {
-      kept.store(px.to_bits(), Ordering::Release);
-   }
-}
-
-/// The pixels [`set_room`] leaves free, none once [`pad_body`] is off, since a
-/// theme can keep the layout hook in.
-fn room() -> [f32; 2] {
-   if !PADDING.load(Ordering::Acquire) {
-      return [0.0; 2];
-   }
-   ROOM
-      .each_ref()
-      .map(|px| f32::from_bits(px.load(Ordering::Acquire)))
-}
-
 /// Whether the body's padding wants the layout hook.
 fn padding() -> bool {
-   PADDING.load(Ordering::Acquire) && supported()
+   crate::rail_row::held() && supported()
 }
 
 /// Counts one layout of a container at `path`, its own ID last, while
@@ -454,23 +422,24 @@ fn hooks(sheet: Option<&Sheet>) -> [(&'static Hook, bool); 7] {
    let ending = |target| sheet.is_some_and(|sheet| sheet.index.any_ending_in(target));
    let [glyph, picture, svg, quad] = &paint::HOOKS;
    let lens = lensing();
+   let row = padding();
    [
       (
          &layout::DIV,
-         sheet.is_some_and(lays_out) || inspecting() || lens || padding(),
+         sheet.is_some_and(lays_out) || inspecting() || lens || row,
       ),
       // The request also reads the rem size, which painted `px` follow.
       (
          &layout::NODE,
          ending(Target::Node)
-            || sheet.is_some_and(|sheet| paints_px(sheet) || (padding() && lays_out(sheet))),
+            || sheet.is_some_and(|sheet| paints_px(sheet) || (row && lays_out(sheet))),
       ),
       (&layout::SVG, ending(Target::Svg)),
       (glyph, ending(Target::Text)),
       (picture, ending(Target::Image) || lens),
       (svg, ending(Target::Icon)),
       // The server row turns its markers there.
-      (quad, ending(Target::Box) || lens || padding()),
+      (quad, ending(Target::Box) || lens || row),
    ]
 }
 
@@ -526,27 +495,10 @@ fn off(why: String) {
    crate::mana_theme::request_apply();
 }
 
-/// Tells the user once that the theme's element rules are not applied.
-fn tell(why: &str) {
-   static TOLD: Once = Once::new();
-   TOLD.call_once(|| {
-      let body = format!("{why}. The theme's colors still apply.");
-      let _ = std::thread::Builder::new().spawn(move || {
-         let notice = notices::Notice::plain("Sunbird", "Element rules are off", Some(&body));
-         notices::show_when_ready(notice, Duration::from_secs(30));
-      });
-   });
-}
-
-/// Tells the user once that the server row a plugin holds is not drawn.
-fn tell_row(why: &str) {
-   static TOLD: Once = Once::new();
-   TOLD.call_once(|| {
-      let body = format!("{why}. The servers stay at the side.");
-      let _ = std::thread::Builder::new().spawn(move || {
-         let notice = notices::Notice::plain("Sunbird", "Server row is off", Some(&body));
-         notices::show_when_ready(notice, Duration::from_secs(30));
-      });
+fn tell(title: &'static str, body: String) {
+   let _ = std::thread::Builder::new().spawn(move || {
+      let notice = notices::Notice::plain("Sunbird", title, Some(&body));
+      notices::show_when_ready(notice, Duration::from_secs(30));
    });
 }
 
@@ -690,12 +642,24 @@ impl Flushed {
       if let (Some(why), Some(elements)) = (&why, &self.elements)
          && !(elements.dark.rules.is_empty() && elements.light.rules.is_empty())
       {
-         tell(why);
+         static TOLD: Once = Once::new();
+         TOLD.call_once(|| {
+            tell(
+               "Element rules are off",
+               format!("{why}. The theme's colors still apply."),
+            );
+         });
       }
       if let Some(why) = &why
-         && PADDING.load(Ordering::Acquire)
+         && crate::rail_row::held()
       {
-         tell_row(why);
+         static TOLD: Once = Once::new();
+         TOLD.call_once(|| {
+            tell(
+               "Server row is off",
+               format!("{why}. The servers stay at the side."),
+            );
+         });
       }
       let showing = self.elements.clone().filter(|_| why.is_none());
       let same = match (&self.showing, &showing) {
