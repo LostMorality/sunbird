@@ -39,8 +39,12 @@ const VK_RCONTROL: i32 = 0xA3;
 const VK_LMENU: i32 = 0xA4;
 const VK_RMENU: i32 = 0xA5;
 const VK_F1: usize = 0x70;
+const GWL_EXSTYLE: i32 = -20;
+const WS_EX_TOOLWINDOW: i32 = 0x80;
 
 static WATCHER_STARTED: AtomicBool = AtomicBool::new(false);
+#[cfg(debug_assertions)]
+static HOOKED: AtomicBool = AtomicBool::new(false);
 
 #[repr(C)]
 struct Point {
@@ -50,11 +54,11 @@ struct Point {
 
 #[repr(C)]
 #[derive(Clone, Copy)]
-struct Rect {
-   left:   i32,
-   top:    i32,
-   right:  i32,
-   bottom: i32,
+pub struct Rect {
+   pub left:   i32,
+   pub top:    i32,
+   pub right:  i32,
+   pub bottom: i32,
 }
 
 /// The fields of a Win32 `MSG` the hook reads and rewrites, which open it.
@@ -74,6 +78,7 @@ unsafe extern "system" {
    fn EnumWindows(cb: unsafe extern "system" fn(*mut c_void, isize) -> i32, lparam: isize) -> i32;
    fn GetWindowThreadProcessId(hwnd: *mut c_void, pid: *mut u32) -> u32;
    fn IsWindowVisible(hwnd: *mut c_void) -> i32;
+   fn GetWindowLongW(hwnd: *mut c_void, index: i32) -> i32;
    fn GetClassNameW(hwnd: *mut c_void, buf: *mut u16, max: i32) -> i32;
    fn GetClientRect(hwnd: *mut c_void, rect: *mut Rect) -> i32;
    fn GetCursorPos(pt: *mut Point) -> i32;
@@ -96,11 +101,16 @@ unsafe extern "system" fn key_hook(code: i32, wparam: usize, lparam: isize) -> i
       // SAFETY: for `WH_GETMESSAGE`, `lparam` is the `MSG` being retrieved,
       // which the hook may rewrite before the thread dispatches it.
       let msg = unsafe { &mut *(lparam as *mut Msg) };
+      #[cfg(debug_assertions)]
+      let held = crate::input::take_held(msg.message, msg.wparam);
+      #[cfg(not(debug_assertions))]
+      let held = false;
       let global = matches!(
          msg.message,
          WM_KEYDOWN | WM_SYSKEYDOWN | WM_KEYUP | WM_SYSKEYUP
       ) && crate::global_keys::window_key(msg.message, msg.wparam, msg.time);
-      if global
+      if held
+         || global
          || (matches!(msg.message, WM_KEYDOWN | WM_SYSKEYDOWN) && take_key(msg.wparam, msg.lparam))
       {
          // Taken: Discord gets nothing to dispatch.
@@ -167,6 +177,11 @@ unsafe extern "system" fn enum_discord_windows(hwnd: *mut c_void, lparam: isize)
       if pid != ctx.pid || IsWindowVisible(hwnd) == 0 {
          return 1;
       }
+      // A notification is a tool window above the main one, and can be as
+      // large as the size check below.
+      if GetWindowLongW(hwnd, GWL_EXSTYLE) & WS_EX_TOOLWINDOW != 0 {
+         return 1;
+      }
       let mut cls = [0u16; 128];
       let len = GetClassNameW(hwnd, cls.as_mut_ptr(), 128);
       if len > 0 {
@@ -206,7 +221,7 @@ fn find_discord_hwnd() -> *mut c_void {
 /// Discord's main window, kept once found: a drag reads the pointer every
 /// frame, and walking every top-level window of the desktop each time would
 /// be the whole cost of it.
-fn discord_hwnd() -> *mut c_void {
+pub fn discord_hwnd() -> *mut c_void {
    static FOUND: AtomicIsize = AtomicIsize::new(0);
    let cached = FOUND.load(Ordering::Relaxed) as *mut c_void;
    // SAFETY: a liveness query on a handle this process found itself, which
@@ -269,6 +284,12 @@ pub fn pointer() -> Option<(f32, f32)> {
    read.then_some((at.x as f32 / scale, at.y as f32 / scale))
 }
 
+/// Whether `key_hook` runs on Discord's window thread yet.
+#[cfg(debug_assertions)]
+pub fn window_hooked() -> bool {
+   HOOKED.load(Ordering::Acquire)
+}
+
 /// Hooks the thread that owns Discord's main window, once it exists.
 fn hook_window_thread() -> bool {
    let found = find_discord_hwnd();
@@ -282,6 +303,8 @@ fn hook_window_thread() -> bool {
       thread != 0 && !SetWindowsHookExW(WH_GETMESSAGE, key_hook, ptr::null_mut(), thread).is_null()
    };
    if hooked {
+      #[cfg(debug_assertions)]
+      HOOKED.store(true, Ordering::Release);
       log::info!("devtools: Ctrl+Shift+X and plugin shortcuts hooked on Discord's window thread");
    }
    hooked
