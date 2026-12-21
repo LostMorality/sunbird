@@ -70,7 +70,7 @@ use crate::{
 pub const ID: &str = "sunbird-server-row";
 /// The space at either side of an icon with the gap to the next, as a share of
 /// the rail's width, which follows the zoom: 12 of 72 pixels.
-const SIDE: f32 = 12.0 / 72.0;
+pub const SIDE: f32 = 12.0 / 72.0;
 /// The gap between two entries: 8 of 72 pixels.
 const GAP: f32 = 8.0 / 72.0;
 /// The widest a marker's own box may be. It is 8 of 72 pixels wide.

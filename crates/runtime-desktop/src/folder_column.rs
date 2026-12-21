@@ -372,10 +372,13 @@ fn hook_column(image: &Image<'static>, found: &PublishedColumn) -> bool {
    }
 }
 
-/// Whether the sidebar publishes its width past the column: it is drawn, and
-/// the channel list's rows get their own width back.
-pub fn spans() -> bool {
-   SPANS.load(Ordering::Acquire) && shown()
+/// The width the sidebar can include when the channel list can subtract it.
+pub fn published_width() -> f32 {
+   if SPANS.load(Ordering::Acquire) {
+      width()
+   } else {
+      0.0
+   }
 }
 
 /// Whether the column can be drawn on this build.
@@ -391,10 +394,8 @@ pub fn ready_for_row() -> bool {
       && SPANS.load(Ordering::Acquire)
 }
 
-/// Whether the last render drew the column, which the sidebar's published
-/// width then covers.
-pub fn shown() -> bool {
-   SHOWN.load(Ordering::Acquire) != 0
+fn width() -> f32 {
+   f32::from_bits(SHOWN.load(Ordering::Acquire))
 }
 
 /// Whether the column takes the open folders: a plugin holds the tweak, and
@@ -662,8 +663,12 @@ fn build(
       }
       return None;
    };
+   // The rail and the folder each pad both sides. Share the middle padding.
+   let shared = px * crate::rail_row::SIDE;
+   let extra = px - shared;
    let mut column = v_stack(GAP_PX)?;
    style_div(&mut column, |s| {
+      s.length(s.at.margin[3], gpui_px(-shared));
       s.length(s.at.size[0], gpui_px(px));
       s.length(s.at.size[1], W_FULL);
       s.float(s.at.flex_shrink, 0.0);
@@ -693,7 +698,7 @@ fn build(
    }
    let mut row = gpui::flex(gpui::raw_div()?)?;
    style_div(&mut row, |s| {
-      s.length(s.at.size[0], gpui_px(px * 2.0));
+      s.length(s.at.size[0], gpui_px(px + extra));
       if let Some(height) = height {
          s.length(s.at.size[1], height);
       }
@@ -702,13 +707,13 @@ fn build(
    // SAFETY: the row is a `Div` of the same `size` bytes, which takes the
    // rail's place in the render's return slot.
    unsafe { std::ptr::copy_nonoverlapping(row.as_ptr(), out, size) };
-   Some(px)
+   Some(extra)
 }
 
 /// The channel list pushes the user panel right by the column's width.
 /// Move it back as it widens so its right edge stays over the channel list.
 fn widen(style: *mut u8, panel: bool) {
-   let px = f32::from_bits(SHOWN.load(Ordering::Acquire));
+   let px = width();
    if px <= 0.0 || style.is_null() {
       return;
    }
