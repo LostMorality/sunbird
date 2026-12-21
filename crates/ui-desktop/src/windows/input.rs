@@ -15,10 +15,6 @@ use std::{
       MutexGuard,
       OnceLock,
       PoisonError,
-      atomic::{
-         AtomicBool,
-         Ordering,
-      },
    },
    thread,
    time::Duration,
@@ -114,11 +110,6 @@ unsafe extern "system" {
 #[link(name = "kernel32")]
 unsafe extern "system" {
    fn GetCurrentThreadId() -> u32;
-   fn TrySubmitThreadpoolCallback(
-      callback: unsafe extern "system" fn(*mut c_void, *mut c_void),
-      context: *mut c_void,
-      environment: *const c_void,
-   ) -> i32;
 }
 
 #[link(name = "gdi32")]
@@ -556,58 +547,34 @@ fn settle(owed: &mut VecDeque<Message>) -> bool {
    owed.is_empty()
 }
 
-/// Whether something is settling what is owed.
-static SETTLING: AtomicBool = AtomicBool::new(false);
+/// The thread that settles what is owed, waiting between releases.
+static WORKER: Mutex<Option<thread::JoinHandle<()>>> = Mutex::new(None);
 
-/// Keeps settling on a thread, else on the system thread pool, or here for a
-/// while if neither can start. Only when all three fail does what is left wait
-/// for the next request.
-fn settle_later(left: &mut VecDeque<Message>) {
-   if SETTLING.swap(true, Ordering::AcqRel) {
-      return;
+/// The settling thread, started the first time, or again if it ever ended.
+fn worker() -> Result<thread::Thread, io::Error> {
+   let mut worker = WORKER.lock().unwrap_or_else(PoisonError::into_inner);
+   if let Some(running) = worker.as_ref().filter(|worker| !worker.is_finished()) {
+      return Ok(running.thread().clone());
    }
-   let started = thread::Builder::new().name("sunbird-input".to_owned()).spawn(drain_safely);
-   let Err(error) = started else {
-      return;
-   };
-   // SAFETY: `drain_pooled` takes no context and outlives every callback.
-   if unsafe { TrySubmitThreadpoolCallback(drain_pooled, ptr::null_mut(), ptr::null()) } != 0 {
-      return;
-   }
-   SETTLING.store(false, Ordering::Release);
-   log::warn!("input: could not start a thread to finish a press: {error}");
-   for _ in 0..20 {
-      thread::sleep(Duration::from_millis(50));
-      if settle(left) {
-         return;
-      }
-   }
-   log::warn!("input: a release still waits for room in Discord's queue");
+   let started = thread::Builder::new()
+      .name("sunbird-input".to_owned())
+      .spawn(work)?;
+   let thread = started.thread().clone();
+   *worker = Some(started);
+   drop(worker);
+   Ok(thread)
 }
 
-/// Settles until nothing is owed.
-fn drain() {
+/// Settles whatever is owed when woken, for as long as Discord runs.
+fn work() {
    loop {
-      thread::sleep(Duration::from_millis(50));
-      let mut owed = owed();
-      if settle(&mut owed) {
-         // Before the lock goes, so a release owed next starts a new drain.
-         SETTLING.store(false, Ordering::Release);
-         return;
+      let settled = settle(&mut owed());
+      if settled {
+         thread::park();
+      } else {
+         thread::sleep(Duration::from_millis(50));
       }
    }
-}
-
-/// [`drain`], letting a later release start another if this one panics, and
-/// never unwinding into the thread pool.
-fn drain_safely() {
-   if std::panic::catch_unwind(drain).is_err() {
-      SETTLING.store(false, Ordering::Release);
-   }
-}
-
-unsafe extern "system" fn drain_pooled(_instance: *mut c_void, _context: *mut c_void) {
-   drain_safely();
 }
 
 /// Posts one request's messages to the window it started with. Only one exists
@@ -616,20 +583,31 @@ struct Sender {
    hwnd:   *mut c_void,
    thread: u32,
    owed:   MutexGuard<'static, VecDeque<Message>>,
+   worker: thread::Thread,
 }
 
 impl Sender {
-   /// `None` without a window, or while an earlier release waits for room.
+   /// `None` without a window, while an earlier release waits for room, or
+   /// without the thread that finishes a release: nothing is pressed that
+   /// might stay down.
    fn new() -> Option<Self> {
+      let worker = worker()
+         .inspect_err(|error| log::warn!("input: could not start its thread: {error}"))
+         .ok()?;
       let mut owed = owed();
       if !settle(&mut owed) {
-         settle_later(&mut owed);
+         worker.unpark();
          return None;
       }
       let hwnd = window()?;
       // SAFETY: a lookup for a window, which answers 0 once it is gone.
       let thread = unsafe { GetWindowThreadProcessId(hwnd, ptr::null_mut()) };
-      (thread != 0).then_some(Self { hwnd, thread, owed })
+      (thread != 0).then_some(Self {
+         hwnd,
+         thread,
+         owed,
+         worker,
+      })
    }
 
    fn to_window(&self, id: u32, wparam: usize, lparam: usize) -> Message {
@@ -676,7 +654,7 @@ impl Sender {
          return true;
       }
       self.owed.push_back(message);
-      settle_later(&mut self.owed);
+      self.worker.unpark();
       false
    }
 
@@ -703,6 +681,28 @@ const fn pack(low: f64, high: f64) -> usize {
 #[cfg(test)]
 mod tests {
    use super::*;
+
+   #[test]
+   fn the_settling_thread_stays_for_the_next_release() {
+      let first = worker().expect("a thread");
+      // A thread ID no thread has: nothing left to reach, so it settles.
+      let gone = Message {
+         to:     Target::Thread(u32::MAX),
+         id:     WM_KEYUP,
+         wparam: 0,
+         lparam: 0,
+      };
+      for _ in 0..2 {
+         owed().push_back(gone);
+         first.unpark();
+         let settled = (0..100).any(|_| {
+            thread::sleep(Duration::from_millis(10));
+            owed().is_empty()
+         });
+         assert!(settled);
+      }
+      assert_eq!(worker().expect("a thread").id(), first.id());
+   }
 
    #[test]
    fn packs_negative_and_far_positions() {
