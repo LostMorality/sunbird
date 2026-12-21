@@ -97,6 +97,7 @@ unsafe extern "system" {
    fn RegisterWindowMessageW(name: *const u16) -> u32;
    fn ClientToScreen(hwnd: *mut c_void, point: *mut Point) -> i32;
    fn GetClientRect(hwnd: *mut c_void, rect: *mut Rect) -> i32;
+   fn GetAsyncKeyState(key: i32) -> i16;
    fn GetKeyboardState(state: *mut u8) -> i32;
    fn SetKeyboardState(state: *const u8) -> i32;
    fn GetWindowThreadProcessId(hwnd: *mut c_void, process: *mut u32) -> u32;
@@ -413,19 +414,38 @@ fn held_message() -> Option<u32> {
 const HOLD: usize = 1 << 8;
 
 /// Shift, Ctrl and Alt and the sides of them, with the modifiers that hold each.
-const HELD_KEYS: [(usize, u64); 7] = [
+/// Right Ctrl is never held, or `AltGr`'s Ctrl+Alt would count as a shortcut's.
+const HELD_KEYS: [(usize, u64); 8] = [
    (0x10, modifier::SHIFT),
    (0xA0, modifier::SHIFT),
    (0x11, modifier::CONTROL),
    (0xA2, modifier::CONTROL),
+   (0xA3, 0),
    (0x12, modifier::OPTION | modifier::ALT_GR),
    (0xA4, modifier::OPTION),
    (0xA5, modifier::ALT_GR),
 ];
 
 thread_local! {
-   /// `HELD_KEYS` as the owner had them when the press under way started.
-   static BEFORE: Cell<Option<[u8; HELD_KEYS.len()]>> = const { Cell::new(None) };
+   /// `HELD_KEYS` as the owner had them when the press under way started, each
+   /// with what the press set it to.
+   static BEFORE: Cell<Option<[(u8, u8); HELD_KEYS.len()]>> = const { Cell::new(None) };
+}
+
+/// What a key goes back to after a press that `set` it, given its state `now`
+/// and `before` the press. The owner may have pressed or let go of it since: a
+/// changed state is theirs to keep, and one that was down stays down only while
+/// the key `is_down`, as letting go of a key set to up changes nothing.
+fn given_back(before: u8, set: u8, now: u8, is_down: impl FnOnce() -> bool) -> u8 {
+   const DOWN: u8 = 0x80;
+
+   if now != set {
+      now
+   } else if before & DOWN != 0 && !is_down() {
+      before & !DOWN
+   } else {
+      before
+   }
 }
 
 /// Takes `HELD` on the window's thread, from its message hook. Only that
@@ -437,17 +457,22 @@ pub(crate) fn take_held(message: u32, modifiers: usize) -> bool {
    let mut state = [0u8; 256];
    // SAFETY: the call is given the 256 bytes it takes.
    unsafe { GetKeyboardState(state.as_mut_ptr()) };
-   let keys = if modifiers & HOLD == 0 {
-      BEFORE.take()
+   if modifiers & HOLD == 0 {
+      let Some(before) = BEFORE.take() else {
+         return true;
+      };
+      for ((key, _), (before, set)) in HELD_KEYS.into_iter().zip(before) {
+         let is_down = || {
+            // SAFETY: reads whether a key is down.
+            i32::try_from(key).is_ok_and(|key| unsafe { GetAsyncKeyState(key) } < 0)
+         };
+         state[key] = given_back(before, set, state[key], is_down);
+      }
    } else {
-      BEFORE.set(Some(HELD_KEYS.map(|(key, _)| state[key])));
-      Some(HELD_KEYS.map(|(_, by)| if modifiers as u64 & by == 0 { 0 } else { 0x80 }))
-   };
-   let Some(keys) = keys else {
-      return true;
-   };
-   for ((key, _), value) in HELD_KEYS.into_iter().zip(keys) {
-      state[key] = value;
+      BEFORE.set(Some(HELD_KEYS.map(|(key, by)| {
+         let set = if modifiers as u64 & by == 0 { 0 } else { 0x80 };
+         (std::mem::replace(&mut state[key], set), set)
+      })));
    }
    // SAFETY: the call is given the 256 bytes it takes.
    unsafe { SetKeyboardState(state.as_ptr()) };
@@ -511,8 +536,9 @@ fn settle(owed: &mut VecDeque<Message>) -> bool {
    owed.is_empty()
 }
 
-/// Keeps settling on a thread. If none can start, the next request settles.
-fn settle_later() {
+/// Keeps settling on a thread, or here for a while if none can start. What is
+/// left after that waits for the next request.
+fn settle_later(left: &mut VecDeque<Message>) {
    static RUNNING: AtomicBool = AtomicBool::new(false);
 
    if RUNNING.swap(true, Ordering::AcqRel) {
@@ -532,6 +558,12 @@ fn settle_later() {
    if let Err(error) = started {
       RUNNING.store(false, Ordering::Release);
       log::warn!("input: could not start a thread to finish a press: {error}");
+      for _ in 0..20 {
+         thread::sleep(Duration::from_millis(50));
+         if settle(left) {
+            return;
+         }
+      }
    }
 }
 
@@ -548,7 +580,7 @@ impl Sender {
    fn new() -> Option<Self> {
       let mut owed = owed();
       if !settle(&mut owed) {
-         settle_later();
+         settle_later(&mut owed);
          return None;
       }
       let hwnd = window()?;
@@ -601,7 +633,7 @@ impl Sender {
          return true;
       }
       self.owed.push_back(message);
-      settle_later();
+      settle_later(&mut self.owed);
       false
    }
 
@@ -633,6 +665,17 @@ mod tests {
    fn packs_negative_and_far_positions() {
       assert_eq!(pack(-1.0, 2.0), 0x0002_FFFF);
       assert_eq!(pack(3.0, 1e9), 0x7FFF_0003);
+   }
+
+   #[test]
+   fn a_press_gives_back_only_what_it_changed() {
+      // Untouched since: as before, and still down only while it is.
+      assert_eq!(given_back(0x01, 0x80, 0x80, || false), 0x01);
+      assert_eq!(given_back(0x81, 0, 0, || true), 0x81);
+      assert_eq!(given_back(0x81, 0, 0, || false), 0x01);
+      // Pressed or let go of during the press.
+      assert_eq!(given_back(0, 0, 0x81, || true), 0x81);
+      assert_eq!(given_back(0x81, 0x80, 0, || false), 0);
    }
 
    #[test]
