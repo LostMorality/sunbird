@@ -98,6 +98,7 @@ unsafe extern "system" {
    fn ClientToScreen(hwnd: *mut c_void, point: *mut Point) -> i32;
    fn GetClientRect(hwnd: *mut c_void, rect: *mut Rect) -> i32;
    fn GetAsyncKeyState(key: i32) -> i16;
+   fn GetForegroundWindow() -> *mut c_void;
    fn GetKeyboardState(state: *mut u8) -> i32;
    fn SetKeyboardState(state: *const u8) -> i32;
    fn GetWindowThreadProcessId(hwnd: *mut c_void, process: *mut u32) -> u32;
@@ -108,6 +109,11 @@ unsafe extern "system" {
    fn GetDC(hwnd: *mut c_void) -> *mut c_void;
    fn ReleaseDC(hwnd: *mut c_void, dc: *mut c_void) -> i32;
    fn PrintWindow(hwnd: *mut c_void, dc: *mut c_void, flags: u32) -> i32;
+}
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+   fn GetCurrentThreadId() -> u32;
 }
 
 #[link(name = "gdi32")]
@@ -326,8 +332,9 @@ pub fn press(key: Key, modifiers: u64) -> bool {
       return false;
    };
    let modifiers = modifiers | own;
-   // Only the hook can hold them, so the bare key would be a different press.
-   if modifiers != 0 && !window_hooked() {
+   // Only the hook can hold them, or let go of what the owner holds, so the
+   // key alone could be a different press.
+   if !window_hooked() {
       return false;
    }
    // SAFETY: a lookup in a keyboard layout.
@@ -434,17 +441,18 @@ thread_local! {
 
 /// What a key goes back to after a press that `set` it, given its state `now`
 /// and `before` the press. The owner may have pressed or let go of it since: a
-/// changed state is theirs to keep, and one that was down stays down only while
-/// the key `is_down`, as letting go of a key set to up changes nothing.
+/// changed state is theirs to keep. Letting go of a key set to up changes
+/// nothing, and neither does pressing one set to down, so those two go by
+/// whether the key `is_down`.
 fn given_back(before: u8, set: u8, now: u8, is_down: impl FnOnce() -> bool) -> u8 {
    const DOWN: u8 = 0x80;
 
    if now != set {
       now
-   } else if before & DOWN != 0 && !is_down() {
-      before & !DOWN
+   } else if (before | set) & DOWN != 0 && is_down() {
+      before | DOWN
    } else {
-      before
+      before & !DOWN
    }
 }
 
@@ -461,10 +469,17 @@ pub(crate) fn take_held(message: u32, modifiers: usize) -> bool {
       let Some(before) = BEFORE.take() else {
          return true;
       };
+      // A key held in another program isn't down for Discord, which wouldn't see
+      // it let go.
+      // SAFETY: queries on the calling thread and a window handle, gone or not.
+      let in_front = unsafe {
+         GetWindowThreadProcessId(GetForegroundWindow(), ptr::null_mut()) == GetCurrentThreadId()
+      };
       for ((key, _), (before, set)) in HELD_KEYS.into_iter().zip(before) {
          let is_down = || {
-            // SAFETY: reads whether a key is down.
-            i32::try_from(key).is_ok_and(|key| unsafe { GetAsyncKeyState(key) } < 0)
+            in_front
+               // SAFETY: reads whether a key is down.
+               && i32::try_from(key).is_ok_and(|key| unsafe { GetAsyncKeyState(key) } < 0)
          };
          state[key] = given_back(before, set, state[key], is_down);
       }
@@ -673,6 +688,8 @@ mod tests {
       assert_eq!(given_back(0x01, 0x80, 0x80, || false), 0x01);
       assert_eq!(given_back(0x81, 0, 0, || true), 0x81);
       assert_eq!(given_back(0x81, 0, 0, || false), 0x01);
+      // Pressed by the owner while the press already held it.
+      assert_eq!(given_back(0, 0x80, 0x80, || true), 0x80);
       // Pressed or let go of during the press.
       assert_eq!(given_back(0, 0, 0x81, || true), 0x81);
       assert_eq!(given_back(0x81, 0x80, 0, || false), 0);
