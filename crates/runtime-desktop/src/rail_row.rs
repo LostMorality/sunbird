@@ -420,7 +420,7 @@ fn row_height(width: u64) -> Option<f32> {
 }
 
 /// The pixels `length` is, unless it is of another kind.
-fn pixels(length: u64) -> Option<f32> {
+pub fn pixels(length: u64) -> Option<f32> {
    (length & 0xFFFF_FFFF == PIXELS)
       .then(|| f32::from_bits((length >> 32) as u32))
       .filter(|px| px.is_finite())

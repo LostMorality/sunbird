@@ -92,8 +92,6 @@ const OVERFLOW_SCROLL: u8 = 3;
 /// How long the column asks for frames after its folders change, so the
 /// drawer's 150 ms open transitions run to the end.
 const SETTLE_MS: u64 = 600;
-/// `Length`'s tag for pixels, in the low word of an `Option<Length>`.
-const PIXELS: u64 = 0;
 
 static FOLDERS: OnceLock<Folders> = OnceLock::new();
 static CONTAINS: OnceLock<ContainsFn> = OnceLock::new();
@@ -654,17 +652,16 @@ fn build(
       background = s.read::<[u8; 0x48]>(s.at.background);
       s.float(s.at.flex_shrink, 0.0);
    });
-   let px = match width {
-      Some(width) if width & 0xFFFF_FFFF == PIXELS => f32::from_bits((width >> 32) as u32),
-      _ => 0.0,
-   };
-   if !px.is_finite() || px <= 0.0 {
+   let Some(px) = width
+      .and_then(crate::rail_row::pixels)
+      .filter(|&px| px > 0.0)
+   else {
       static WARNED: AtomicBool = AtomicBool::new(false);
       if !WARNED.swap(true, Ordering::Relaxed) {
          log::warn!("folder column: the rail's width is no pixel length, no column");
       }
       return None;
-   }
+   };
    let mut column = v_stack(GAP_PX)?;
    style_div(&mut column, |s| {
       s.length(s.at.size[0], gpui_px(px));
@@ -708,47 +705,26 @@ fn build(
    Some(px)
 }
 
-/// Widens the box `style` lays a view out in by the column.
-fn widen(style: *mut u8) {
+/// The channel list pushes the user panel right by the column's width.
+/// Move it back as it widens so its right edge stays over the channel list.
+fn widen(style: *mut u8, panel: bool) {
    let px = f32::from_bits(SHOWN.load(Ordering::Acquire));
    if px <= 0.0 || style.is_null() {
       return;
    }
-   if let Some(layout) = gpui::layout() {
-      // SAFETY: the workspace hands the box its live `StyleRefinement`.
-      unsafe { grow(style, layout.style.size[0], px) };
-   }
-}
-
-/// Widens the user panel's box and moves it back by the column, which pushed
-/// it along with the channel list it is laid out from.
-fn widen_panel(style: *mut u8) {
-   widen(style);
-   let px = f32::from_bits(SHOWN.load(Ordering::Acquire));
-   if px <= 0.0 || style.is_null() {
+   let Some(layout) = gpui::layout() else {
       return;
-   }
-   if let Some(layout) = gpui::layout() {
-      // SAFETY: the workspace hands the box its live `StyleRefinement`.
-      unsafe { grow(style, layout.style.inset[3], -px) };
-   }
-}
-
-/// Adds `px` to the length at `field`, unless it is of another kind.
-///
-/// # Safety
-/// `style` is a live `StyleRefinement` and `field` the offset of a length in
-/// it, eight bytes.
-unsafe fn grow(style: *mut u8, field: usize, px: f32) {
-   // SAFETY: `style` is live and the length's eight bytes lie in it, as the
-   // caller guarantees.
-   unsafe {
-      let length = style.add(field).cast::<[u8; 8]>();
-      let value = u64::from_ne_bytes(length.read());
-      if value & 0xFFFF_FFFF == PIXELS {
-         let grown = f32::from_bits((value >> 32) as u32) + px;
-         length.write(gpui_px(grown).to_ne_bytes());
+   };
+   // SAFETY: the workspace passes the box its live `StyleRefinement`.
+   let style = unsafe { gpui::Style::at(style, &layout.style) };
+   let shift = |field, delta| {
+      if let Some(value) = style.read::<u64>(field).and_then(crate::rail_row::pixels) {
+         style.length(field, gpui_px(value + delta));
       }
+   };
+   shift(style.at.size[0], px);
+   if panel {
+      shift(style.at.inset[3], -px);
    }
 }
 
@@ -761,7 +737,7 @@ unsafe extern "C" fn rail_box_call(
    cached: usize,
 ) -> *mut u8 {
    crate::rail_row::place(style);
-   widen(style);
+   widen(style, false);
    // SAFETY: forwards the call's own arguments.
    unsafe { BOXED.wait()(out, view, style, cached) }
 }
@@ -775,7 +751,7 @@ unsafe extern "C" fn panel_box_call(
    cached: usize,
 ) -> *mut u8 {
    crate::rail_row::place_panel(style);
-   widen_panel(style);
+   widen(style, true);
    // SAFETY: forwards the call's own arguments.
    unsafe { BOXED.wait()(out, view, style, cached) }
 }
@@ -791,10 +767,10 @@ unsafe extern "C" fn box_detour(
    let boxed = *BOXED.wait();
    if ret == RAIL_RETURN.load(Ordering::Acquire) {
       crate::rail_row::place(style);
-      widen(style);
+      widen(style, false);
    } else if ret == PANEL_RETURN.load(Ordering::Acquire) {
       crate::rail_row::place_panel(style);
-      widen_panel(style);
+      widen(style, true);
    }
    // SAFETY: forwards the call's own arguments.
    unsafe { boxed(out, view, style, cached) }
