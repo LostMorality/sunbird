@@ -114,6 +114,11 @@ unsafe extern "system" {
 #[link(name = "kernel32")]
 unsafe extern "system" {
    fn GetCurrentThreadId() -> u32;
+   fn TrySubmitThreadpoolCallback(
+      callback: unsafe extern "system" fn(*mut c_void, *mut c_void),
+      context: *mut c_void,
+      environment: *const c_void,
+   ) -> i32;
 }
 
 #[link(name = "gdi32")]
@@ -551,35 +556,58 @@ fn settle(owed: &mut VecDeque<Message>) -> bool {
    owed.is_empty()
 }
 
-/// Keeps settling on a thread, or here for a while if none can start. What is
-/// left after that waits for the next request.
-fn settle_later(left: &mut VecDeque<Message>) {
-   static RUNNING: AtomicBool = AtomicBool::new(false);
+/// Whether something is settling what is owed.
+static SETTLING: AtomicBool = AtomicBool::new(false);
 
-   if RUNNING.swap(true, Ordering::AcqRel) {
+/// Keeps settling on a thread, else on the system thread pool, or here for a
+/// while if neither can start. Only when all three fail does what is left wait
+/// for the next request.
+fn settle_later(left: &mut VecDeque<Message>) {
+   if SETTLING.swap(true, Ordering::AcqRel) {
       return;
    }
-   let started = thread::Builder::new().name("sunbird-input".to_owned()).spawn(|| {
-      loop {
-         thread::sleep(Duration::from_millis(50));
-         let mut owed = owed();
-         if settle(&mut owed) {
-            // Before the lock goes, so a release owed next starts a new thread.
-            RUNNING.store(false, Ordering::Release);
-            return;
-         }
-      }
-   });
-   if let Err(error) = started {
-      RUNNING.store(false, Ordering::Release);
-      log::warn!("input: could not start a thread to finish a press: {error}");
-      for _ in 0..20 {
-         thread::sleep(Duration::from_millis(50));
-         if settle(left) {
-            return;
-         }
+   let started = thread::Builder::new().name("sunbird-input".to_owned()).spawn(drain_safely);
+   let Err(error) = started else {
+      return;
+   };
+   // SAFETY: `drain_pooled` takes no context and outlives every callback.
+   if unsafe { TrySubmitThreadpoolCallback(drain_pooled, ptr::null_mut(), ptr::null()) } != 0 {
+      return;
+   }
+   SETTLING.store(false, Ordering::Release);
+   log::warn!("input: could not start a thread to finish a press: {error}");
+   for _ in 0..20 {
+      thread::sleep(Duration::from_millis(50));
+      if settle(left) {
+         return;
       }
    }
+   log::warn!("input: a release still waits for room in Discord's queue");
+}
+
+/// Settles until nothing is owed.
+fn drain() {
+   loop {
+      thread::sleep(Duration::from_millis(50));
+      let mut owed = owed();
+      if settle(&mut owed) {
+         // Before the lock goes, so a release owed next starts a new drain.
+         SETTLING.store(false, Ordering::Release);
+         return;
+      }
+   }
+}
+
+/// [`drain`], letting a later release start another if this one panics, and
+/// never unwinding into the thread pool.
+fn drain_safely() {
+   if std::panic::catch_unwind(drain).is_err() {
+      SETTLING.store(false, Ordering::Release);
+   }
+}
+
+unsafe extern "system" fn drain_pooled(_instance: *mut c_void, _context: *mut c_void) {
+   drain_safely();
 }
 
 /// Posts one request's messages to the window it started with. Only one exists
