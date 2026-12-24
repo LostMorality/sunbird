@@ -264,6 +264,7 @@ pub mod buttons {
          str_to_any,
          style_div,
          svg_any,
+         with_div,
          write_any,
       },
       js,
@@ -814,16 +815,6 @@ pub mod buttons {
       if buttons.is_empty() {
          return;
       }
-      // SAFETY: `wrapper` holds the div `Div::id` just returned, and gets back
-      // the div it becomes.
-      let div = unsafe { ptr::read(wrapper) };
-      let Some(mut div) = flex(div) else {
-         return;
-      };
-      style_div(&mut div, |s| {
-         s.lengths(&s.at.gap, gpui_rems(EMOJI_GAP_REMS));
-         s.set(s.at.align_items, ALIGN_CENTER);
-      });
       let Some(mut ours) = h_row(0.0, false) else {
          return;
       };
@@ -837,9 +828,16 @@ pub mod buttons {
          }
       }
       drop(buttons);
-      div = push_div(div, ours);
-      // SAFETY: as above.
-      unsafe { ptr::write(wrapper, div) };
+      let edit = |div| {
+         let mut div = flex(div)?;
+         style_div(&mut div, |s| {
+            s.lengths(&s.at.gap, gpui_rems(EMOJI_GAP_REMS));
+            s.set(s.at.align_items, ALIGN_CENTER);
+         });
+         Some(push_div(div, ours))
+      };
+      // SAFETY: `wrapper` holds the div `Div::id` just returned.
+      unsafe { with_div(wrapper, edit) };
       crate::health::slot_drawn(phoenix_runtime::MountSlot::ComposerActions);
    }
 
@@ -875,11 +873,8 @@ pub mod buttons {
       let Some(ours) = build_account_row(true) else {
          return;
       };
-      // SAFETY: `pair` holds the div `Div::id` just returned, and gets back the
-      // div it becomes.
-      let div = unsafe { ptr::read(pair) };
-      // SAFETY: as above.
-      unsafe { ptr::write(pair, push_div(div, ours)) };
+      // SAFETY: `pair` holds the div `Div::id` just returned.
+      unsafe { with_div(pair, |div| Some(push_div(div, ours))) };
    }
 
    /// `row` with `cell` added, inside a tooltip of `button`'s label when

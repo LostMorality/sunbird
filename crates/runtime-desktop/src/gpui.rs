@@ -1914,6 +1914,34 @@ pub unsafe fn restyle(div: *mut u8, f: impl FnOnce(&Style)) {
    }
 }
 
+/// Replaces the div in `slot` with what `edit` makes of it, or leaves it alone
+/// on `None`.
+///
+/// # Safety
+/// `slot` holds a live native Div with exclusive access for the call.
+pub unsafe fn with_div(slot: *mut RawDiv, edit: impl FnOnce(RawDiv) -> Option<RawDiv>) {
+   if let Some(layout) = layout() {
+      // SAFETY: the caller's, and `sigs` checked that the size fits `RawDiv`.
+      unsafe { edit_slot(slot.cast(), layout.div.size, edit) };
+   }
+}
+
+/// # Safety
+/// `slot` holds a live `size`-byte Div with exclusive access for the call, and
+/// `size` fits in `RawDiv`.
+unsafe fn edit_slot(slot: *mut u8, size: usize, edit: impl FnOnce(RawDiv) -> Option<RawDiv>) {
+   // The slot holds only Discord's own `Div`, smaller than `RawDiv` (0x88 of
+   // 0x100 bytes on 2498): moving a whole `RawDiv` overwrites the caller's
+   // locals past it.
+   let mut div = RawDiv::zeroed();
+   // SAFETY: the caller's; the div moves out here and the edited one back.
+   unsafe { ptr::copy_nonoverlapping(slot, div.as_mut_ptr(), size) };
+   if let Some(div) = edit(div) {
+      // SAFETY: as above, writing only the slot's own `size` bytes.
+      unsafe { ptr::copy_nonoverlapping(div.as_ptr(), slot, size) };
+   }
+}
+
 /// Sets a fresh `Div`'s native hover background and gives GPUI a stable ID
 /// to store hover state against. Without the ID, pointer motion won't redraw it.
 #[cfg(all(windows, x86_desktop))]
@@ -3307,6 +3335,27 @@ impl CatalogGroup {
 #[cfg(test)]
 mod tests {
    use std::collections::{BTreeMap, BTreeSet};
+
+   #[test]
+   fn editing_a_div_leaves_what_follows_its_slot_alone() {
+      const SIZE: usize = 0x88;
+      const START: usize = 8;
+      let mut stack = super::Scratch::<0x200>([0xAA; 0x200]);
+      // SAFETY: the slot and the room past it are inside `stack`.
+      let slot = unsafe { stack.as_mut_ptr().add(START) };
+      let edit = |div: super::RawDiv| {
+         assert_eq!(div.bytes()[..SIZE], [0xAA; SIZE]);
+         assert!(div.bytes()[SIZE..].iter().all(|&byte| byte == 0));
+         Some(super::Scratch([0x11; super::layout::DIV_CAP]))
+      };
+      // SAFETY: `slot` has `SIZE` bytes, which fit in `RawDiv`.
+      unsafe { super::edit_slot(slot, SIZE, edit) };
+
+      let (before, rest) = stack.bytes().split_at(START);
+      let (div, after) = rest.split_at(SIZE);
+      assert!(div.iter().all(|&byte| byte == 0x11));
+      assert!(before.iter().chain(after).all(|&byte| byte == 0xAA));
+   }
 
    #[test]
    fn staged_update_covers_only_the_same_release_and_plugin_contents() {

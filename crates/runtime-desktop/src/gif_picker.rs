@@ -7,7 +7,6 @@ use std::{
       self,
       AssertUnwindSafe,
    },
-   ptr,
    sync::{
       Mutex,
       OnceLock,
@@ -43,6 +42,7 @@ use crate::{
       push_div,
       raw_div,
       style_div,
+      with_div,
    },
 };
 
@@ -476,27 +476,12 @@ fn join(slot: *mut RawDiv) {
    let over = cells
       .into_iter()
       .fold(over, |row, (cell, _)| push_div(row, cell));
-   with_div(slot, |mut bar| {
+   let edit = |mut bar| {
       style_div(&mut bar, |s| s.length(s.at.padding[1], gpui_rems(width)));
-      push_div(bar, over)
-   });
-}
-
-/// Replaces the div in `slot` with what `edit` makes of it.
-fn with_div(slot: *mut RawDiv, edit: impl FnOnce(RawDiv) -> RawDiv) {
-   // The slot holds only Discord's own `Div`, smaller than `RawDiv` (0x88 of
-   // 0x100 bytes on 2498): moving a whole `RawDiv` overwrites the caller's
-   // locals past it.
-   let Some(size) = gpui::layout().map(|layout| layout.div.size) else {
-      return;
+      Some(push_div(bar, over))
    };
-   let mut div = RawDiv::zeroed();
-   // SAFETY: `slot` holds a `size`-byte div, which `size` fits in `RawDiv`
-   // (checked by `sigs`), moved out here and the edited one moved back.
-   unsafe { ptr::copy_nonoverlapping(slot.cast::<u8>(), div.as_mut_ptr(), size) };
-   let div = edit(div);
-   // SAFETY: as above, writing only the slot's own `size` bytes.
-   unsafe { ptr::copy_nonoverlapping(div.as_ptr(), slot.cast::<u8>(), size) };
+   // SAFETY: `slot` holds the bar's live div, which nothing else uses here.
+   unsafe { with_div(slot, edit) };
 }
 
 /// Each plugin button in a cell spaced from what it follows, with the cell's

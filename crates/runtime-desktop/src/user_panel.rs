@@ -48,11 +48,13 @@ use crate::{
       push_any,
       push_div,
       raw_div,
+      restyle,
       str_to_any,
       style_div,
       svg_any,
       text_block,
       v_stack,
+      with_div,
    },
    headers::chrome_px,
    js,
@@ -285,11 +287,7 @@ unsafe extern "C" fn wrap_detour(slot: usize, stack: *mut u8, rc: usize, ret: us
       // row out narrower than the 264 px the resize handle allows, so at the
       // rail's width the mic, headset and gear spill over the message box.
       // SAFETY: as below, `stack` is the render's finished stack `Div`.
-      unsafe {
-         let mut div = stack.cast::<RawDiv>().read_unaligned();
-         style_div(&mut div, |s| s.set(s.at.display, DISPLAY_NONE));
-         stack.cast::<RawDiv>().write_unaligned(div);
-      }
+      unsafe { restyle(stack, |s| s.set(s.at.display, DISPLAY_NONE)) };
    }
    let cards = if ours { CARDS.take() } else { Vec::new() };
    if !cards.is_empty() && !stack.is_null() {
@@ -297,12 +295,10 @@ unsafe extern "C" fn wrap_detour(slot: usize, stack: *mut u8, rc: usize, ret: us
       // checked the wrap call takes, and gets back the div it becomes. Appended
       // after Discord's children, the panels paint over the account area's
       // background.
-      // Discord's local need not be as aligned as `RawDiv`'s scratch buffer.
       unsafe {
-         let div = cards
-            .into_iter()
-            .fold(stack.cast::<RawDiv>().read_unaligned(), push_div);
-         stack.cast::<RawDiv>().write_unaligned(div);
+         with_div(stack.cast(), |div| {
+            Some(cards.into_iter().fold(div, push_div))
+         });
       }
    }
    // SAFETY: forwards the wrap call's own arguments.
@@ -377,16 +373,9 @@ pub fn join(stack: *mut RawDiv) {
       if cards.is_empty() {
          return;
       }
-      // SAFETY: `stack` holds the div `Div::id` just returned, and gets back
-      // the div it becomes.
-      let mut div = unsafe { ptr::read(stack) };
-      for px in room {
-         if let Some(spacer) = spacer(px) {
-            div = push_div(div, spacer);
-         }
-      }
-      // SAFETY: as above.
-      unsafe { ptr::write(stack, div) };
+      let edit = |div| Some(room.into_iter().filter_map(spacer).fold(div, push_div));
+      // SAFETY: `stack` holds the div `Div::id` just returned.
+      unsafe { with_div(stack, edit) };
       CARDS.with_borrow_mut(|held| held.extend(cards));
    }));
 }
