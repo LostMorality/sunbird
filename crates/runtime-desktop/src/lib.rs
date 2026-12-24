@@ -1462,11 +1462,6 @@ impl Platform for Desktop {
          id: String,
       }
 
-      #[derive(serde::Deserialize)]
-      struct Selected {
-         channel_id: String,
-      }
-
       let Some(database) = phoenix_runtime::state()
          .and_then(|state| store::database(&state.files_dir()).ok())
       else {
@@ -1477,11 +1472,7 @@ impl Platform for Desktop {
       #[cfg(not(any(x86_desktop, arm64_desktop)))]
       let drawn = None::<u64>;
       let meta = |key| store::meta(&database, key).ok().flatten();
-      let channel = drawn.map(|channel| channel.to_string()).or_else(|| {
-         meta("selected")
-            .and_then(|raw| serde_json::from_str::<Selected>(&raw).ok())
-            .map(|selected| selected.channel_id)
-      });
+      let channel = open_channel(meta("selected").as_deref(), drawn);
       let guild = channel
          .as_deref()
          .and_then(|channel| channel.parse::<u64>().ok())
@@ -2694,6 +2685,22 @@ fn install_update(
    })
 }
 
+/// The channel on screen, from Phoenix's `selected` row, which names none on
+/// Friends. The message box `drawn` last keeps its channel there, so it only
+/// stands in for a row that can't be read.
+fn open_channel(selected: Option<&str>, drawn: Option<u64>) -> Option<String> {
+   #[derive(serde::Deserialize)]
+   struct Selected {
+      channel_id: Option<String>,
+   }
+
+   let selected = selected.and_then(|raw| serde_json::from_str::<Selected>(raw).ok());
+   selected.map_or_else(
+      || drawn.map(|channel| channel.to_string()),
+      |selected| selected.channel_id,
+   )
+}
+
 fn open_url(url: &str) -> Result<(), UiRefusal> {
    // Windows may route discord:// to another client. Phoenix forwards a link
    // passed on its command line to the running window.
@@ -2714,4 +2721,20 @@ fn open_url(url: &str) -> Result<(), UiRefusal> {
 /// window messages.
 pub fn open_profile(id: u64) {
    std::thread::spawn(move || open_url(&format!("discord://-/users/{id}")));
+}
+
+#[cfg(test)]
+mod tests {
+   use super::open_channel;
+
+   #[test]
+   fn the_open_channel_comes_from_the_selected_row() {
+      let open = |selected| open_channel(selected, Some(7));
+      assert_eq!(
+         open(Some(r#"{"guild_id":"1","channel_id":"5"}"#)).as_deref(),
+         Some("5")
+      );
+      assert_eq!(open(Some(r#"{"guild_id":null,"channel_id":null}"#)), None);
+      assert_eq!(open(None).as_deref(), Some("7"));
+   }
 }

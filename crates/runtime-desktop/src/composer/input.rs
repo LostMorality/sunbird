@@ -57,8 +57,7 @@ static UI_THREAD: OnceLock<ThreadId> = OnceLock::new();
 static PENDING: Mutex<Vec<Request>> = Mutex::new(Vec::new());
 static NEXT: AtomicU64 = AtomicU64::new(0);
 /// The channel whose message box the active window drew last, 0 before one
-/// is drawn. Linux and macOS read the store without its WAL, where the
-/// `selected` row lags until Phoenix checkpoints.
+/// is drawn. It keeps that channel on pages without one, like Friends.
 static DRAWN: AtomicU64 = AtomicU64::new(0);
 
 struct Request {
