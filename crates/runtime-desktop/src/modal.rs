@@ -382,6 +382,7 @@ pub struct ChoiceOption {
 
 #[derive(Clone)]
 struct CodeEditorModal {
+   id:           u64,
    plugin:       String,
    pending_init: Option<String>,
    status:       FieldStatus,
@@ -483,6 +484,7 @@ enum FieldTarget {
 /// The one-line field modal: a plugin URL to install, or a prompt.
 #[derive(Clone)]
 struct InstallUrlModal {
+   id:           u64,
    target:       FieldTarget,
    pending_init: Option<String>,
    status:       FieldStatus,
@@ -920,6 +922,17 @@ impl ModalState {
       true
    }
 
+   /// Closes the install, prompt or editor dialog `id` if it is still open.
+   fn close_field(&mut self, id: u64, now: Instant) -> bool {
+      matches!(
+         &self.active,
+         Some(
+            ActiveModal::CodeEditor(CodeEditorModal { id: cur, .. })
+            | ActiveModal::InstallUrl(InstallUrlModal { id: cur, .. }),
+         ) if *cur == id
+      ) && self.close(now)
+   }
+
    fn render_frame(&mut self, now: Instant) -> Option<RenderFrame> {
       // A page that was replaced or uncovered rather than faded out leaves
       // no closing snapshot, so nothing can draw its queued keys again and
@@ -975,6 +988,7 @@ fn snapshot_modal(modal: &mut ActiveModal, take_init: bool) -> Snapshot {
       ActiveModal::Choice { spec, .. } => Snapshot::Choice(spec.clone()),
       ActiveModal::CodeEditor(ed) => {
          Snapshot::CodeEditor(CodeEditorModal {
+            id:           ed.id,
             plugin:       ed.plugin.clone(),
             pending_init: if take_init {
                ed.pending_init.take()
@@ -989,6 +1003,7 @@ fn snapshot_modal(modal: &mut ActiveModal, take_init: bool) -> Snapshot {
       },
       ActiveModal::InstallUrl(inst) => {
          Snapshot::InstallUrl(InstallUrlModal {
+            id:           inst.id,
             target:       inst.target.clone(),
             pending_init: if take_init {
                inst.pending_init.take()
@@ -1813,7 +1828,7 @@ enum ModalAction {
    Switch(Arc<dyn Fn(bool) + Send + Sync>),
    /// A native `Select`'s options, picked by index.
    Select(Vec<OnPress>),
-   SaveCode(String),
+   SaveCode(u64, String),
    CopyCode,
    TogglePreview,
    SubmitInstallUrl,
@@ -2596,59 +2611,65 @@ fn run_action(action: ModalAction, app: *mut c_void) {
             }
          }
       },
-      ModalAction::SaveCode(plugin) => {
+      ModalAction::SaveCode(id, plugin) => {
          let Some(code) = read_field(app, FieldSlot::Code) else {
             set_editor_status(FieldStatus::Failed("Could not read text field".to_owned()));
             return;
          };
-         save_code(&plugin, &code);
+         save_code(id, &plugin, &code);
       },
       ModalAction::TogglePreview => toggle_preview(app),
       ModalAction::SubmitInstallUrl => {
-         let target = match active_modal().active.as_ref() {
-            Some(ActiveModal::InstallUrl(inst)) => inst.target.clone(),
+         let (id, target) = match active_modal().active.as_ref() {
+            Some(ActiveModal::InstallUrl(inst)) => (inst.id, inst.target.clone()),
             _ => return,
          };
          match target {
             FieldTarget::Install => {},
             FieldTarget::Prompt(prompt) => {
                let Some(raw) = read_field(app, FieldSlot::Url) else {
-                  set_install_status(FieldStatus::Failed(
-                     "Could not read the text field".to_owned(),
-                  ));
+                  set_install_status(
+                     id,
+                     FieldStatus::Failed("Could not read the text field".to_owned()),
+                  );
                   return;
                };
                let text = raw.trim().to_owned();
                if text.is_empty() {
                   return;
                }
-               close_active();
+               close_field(id);
                std::thread::spawn(move || (prompt.on_submit)(text));
                return;
             },
          }
          let Some(raw) = read_field(app, FieldSlot::Url) else {
-            set_install_status(FieldStatus::Failed("Could not read URL field".to_owned()));
+            set_install_status(
+               id,
+               FieldStatus::Failed("Could not read URL field".to_owned()),
+            );
             return;
          };
          let url = raw.trim().to_owned();
          if url.is_empty() {
-            set_install_status(FieldStatus::Failed(
-               "Enter an https:// link to a plugin .js file".to_owned(),
-            ));
+            set_install_status(
+               id,
+               FieldStatus::Failed("Enter an https:// link to a plugin .js file".to_owned()),
+            );
             return;
          }
-         set_install_status(FieldStatus::Working(
-            "Downloading and installing plugin...".to_owned(),
-         ));
+         set_install_status(
+            id,
+            FieldStatus::Working("Downloading and installing plugin...".to_owned()),
+         );
          std::thread::spawn(move || {
             match phoenix_runtime::install(&url) {
                Ok(installed) => {
-                  close_active();
+                  close_field(id);
                   phoenix_ui_desktop::toast(&installed.to_string());
                },
                Err(err) => {
-                  set_install_status(FieldStatus::Failed(err.to_string()));
+                  set_install_status(id, FieldStatus::Failed(err.to_string()));
                },
             }
          });
@@ -2952,6 +2973,7 @@ pub fn open_code_editor(plugin: String, initial_source: String) {
    resolve_pending_choice();
    let under = page_shown();
    set_active(ActiveModal::CodeEditor(CodeEditorModal {
+      id: NEXT_PAGE_ID.fetch_add(1, Ordering::Relaxed),
       plugin,
       pending_init: Some(initial_source),
       status: FieldStatus::Idle,
@@ -2965,6 +2987,7 @@ pub fn open_code_editor(plugin: String, initial_source: String) {
 pub fn open_install_url() {
    resolve_pending_choice();
    set_active(ActiveModal::InstallUrl(InstallUrlModal {
+      id:           NEXT_PAGE_ID.fetch_add(1, Ordering::Relaxed),
       target:       FieldTarget::Install,
       pending_init: Some(String::new()),
       status:       FieldStatus::Idle,
@@ -2985,6 +3008,7 @@ fn page_shown() -> Option<(u64, PageModalSpec)> {
 pub fn open_prompt(prompt: Prompt) {
    resolve_pending_choice();
    set_active(ActiveModal::InstallUrl(InstallUrlModal {
+      id:           NEXT_PAGE_ID.fetch_add(1, Ordering::Relaxed),
       target:       FieldTarget::Prompt(prompt),
       pending_init: Some(String::new()),
       status:       FieldStatus::Idle,
@@ -3093,6 +3117,15 @@ fn close_active() {
    }
 }
 
+/// Closes field dialog `id` once its work is done. A plugin it started can
+/// have opened a dialog of its own by then, which stays.
+fn close_field(id: u64) {
+   let changed = active_modal().close_field(id, Instant::now());
+   if changed {
+      refresh_overlays();
+   }
+}
+
 fn set_editor_status(status: FieldStatus) {
    set_editor_failure(status, None);
 }
@@ -3133,12 +3166,12 @@ fn toggle_preview(app: *mut c_void) {
 
 /// Parses `code` before it replaces `plugin`'s, so a typo shows where it is
 /// without reloading anything, then saves and reloads it.
-fn save_code(plugin: &str, code: &str) {
+fn save_code(id: u64, plugin: &str, code: &str) {
    let saved = phoenix_runtime::installer::check(plugin, code)
       .and_then(|()| phoenix_runtime::save_source(plugin, code.to_owned()));
    let err = match saved {
       Ok(()) => {
-         close_active();
+         close_field(id);
          phoenix_ui_desktop::toast(&format!("Saved & reloaded {plugin}"));
          return;
       },
@@ -3159,9 +3192,11 @@ fn save_code(plugin: &str, code: &str) {
    set_editor_failure(FieldStatus::Failed(message), excerpt);
 }
 
-fn set_install_status(status: FieldStatus) {
+fn set_install_status(id: u64, status: FieldStatus) {
    let mut guard = active_modal();
-   if let Some(ActiveModal::InstallUrl(inst)) = guard.active.as_mut() {
+   if let Some(ActiveModal::InstallUrl(inst)) = guard.active.as_mut()
+      && inst.id == id
+   {
       inst.status = status;
    }
    drop(guard);
@@ -6926,7 +6961,7 @@ fn build_overlay(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
                "sunbird-edit-save",
                "Save & Reload",
                BtnVariant::Primary,
-               ModalAction::SaveCode(ed.plugin.clone()),
+               ModalAction::SaveCode(ed.id, ed.plugin.clone()),
             ),
          ];
          (
@@ -7086,6 +7121,81 @@ fn build_overlay(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
 
 #[cfg(test)]
 mod tests {
+   #[test]
+   fn finished_work_closes_only_the_dialog_it_started_in() {
+      use std::{
+         sync::Arc,
+         time::Instant,
+      };
+
+      use super::{
+         ActiveModal,
+         Choice,
+         CodeEditorModal,
+         FieldStatus,
+         FieldTarget,
+         InstallUrlModal,
+         ModalState,
+         PageModalSpec,
+      };
+
+      let page = || {
+         PageModalSpec {
+            title:    String::new(),
+            sections: Vec::new(),
+            frames:   Vec::new(),
+         }
+      };
+      let install = |id| {
+         ActiveModal::InstallUrl(InstallUrlModal {
+            id,
+            target: FieldTarget::Install,
+            pending_init: None,
+            status: FieldStatus::Idle,
+            under: None,
+         })
+      };
+      let editor = |id| {
+         ActiveModal::CodeEditor(CodeEditorModal {
+            id,
+            plugin: String::new(),
+            pending_init: None,
+            status: FieldStatus::Idle,
+            excerpt: None,
+            preview: None,
+            under: Some((9, page())),
+         })
+      };
+      let now = Instant::now();
+
+      for dialog in [install(1), editor(1)] {
+         let mut state = ModalState::empty();
+         state.open(dialog, now);
+         state.open(
+            ActiveModal::Choice {
+               spec:   page(),
+               choice: Arc::new(Choice::new()),
+               under:  None,
+            },
+            now,
+         );
+         assert!(!state.close_field(1, now));
+         assert!(matches!(state.active, Some(ActiveModal::Choice { .. })));
+      }
+
+      let mut state = ModalState::empty();
+      state.open(install(1), now);
+      state.open(install(2), now);
+      assert!(!state.close_field(1, now));
+      assert!(state.close_field(2, now));
+      assert!(state.active.is_none());
+
+      state.open(editor(3), now);
+      assert!(state.close_field(3, now));
+      assert!(matches!(state.active, Some(ActiveModal::Page { id: 9, .. })));
+      assert!(!state.close_field(3, now));
+   }
+
    #[test]
    fn an_update_retires_only_the_sliders_it_dropped() {
       use phoenix_runtime::{
