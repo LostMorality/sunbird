@@ -145,6 +145,43 @@ pub unsafe fn focus(window: *mut u8, entity: u64) -> bool {
    id.is_some()
 }
 
+/// Whether `window`'s focus is on an editor other than `entity` and the message
+/// boxes, like the field of one of Discord's own dialogs. False where the focus
+/// can't be read, and on a page that holds it with no editor.
+///
+/// # Safety
+///
+/// `window` is the live `&mut Window` being drawn or dispatched a key.
+pub unsafe fn focus_elsewhere(window: *const u8, entity: u64) -> bool {
+   let Some(layout) = FOCUS.get() else {
+      return false;
+   };
+   // SAFETY: the caller's live `Window`, whose `Option<FocusId>` sits at
+   // `focused` with a zero first half for `None`.
+   let id = unsafe {
+      window
+         .add(layout.focused)
+         .cast::<FocusId>()
+         .read_unaligned()
+   };
+   if id[0] == 0 {
+      return false;
+   }
+   let editor = EDITORS
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner)
+      .iter()
+      .find_map(|&(known, entity)| (known == id).then_some(entity));
+   editor.is_some_and(|editor| {
+      editor != entity
+         && !MESSAGE_BOXES
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .any(|&(known, _)| known == editor)
+   })
+}
+
 /// Whether Enter swaps with Ctrl+Enter in `window`: the tweak is held and a
 /// message box showing no suggestions has its focus.
 ///

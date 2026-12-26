@@ -1982,6 +1982,26 @@ pub trait Platform: Sync {
       Err(UiRefusal::NotOnThisPlatform)
    }
 
+   /// Shows a one-line text field titled `title` holding `text`, which names
+   /// `plugin` as the asker, and calls `reply` once with the trimmed text
+   /// submitted, `None` when dismissed, replaced by another modal or closed by
+   /// [`Platform::close_prompt`]. A field that's empty once trimmed can't be
+   /// submitted. Returns at once with the prompt's id; when refused, `reply`
+   /// is dropped uncalled.
+   fn prompt(
+      &self,
+      _plugin: &str,
+      _title: &str,
+      _text: Option<&str>,
+      _reply: Box<dyn FnOnce(Option<String>) + Send>,
+   ) -> Result<u64, UiRefusal> {
+      Err(UiRefusal::NotOnThisPlatform)
+   }
+
+   /// Closes prompt `id` from [`Platform::prompt`] if it's still unanswered,
+   /// answering it `None`.
+   fn close_prompt(&self, _id: u64) {}
+
    /// Whether pages can hold `control`, drawn by the client's own component.
    fn page_control(&self, _control: PageControl) -> Result<(), UiRefusal> {
       Err(UiRefusal::NotOnThisPlatform)
