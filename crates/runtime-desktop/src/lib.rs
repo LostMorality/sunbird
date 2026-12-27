@@ -2876,11 +2876,14 @@ fn open_url(url: &str) -> Result<(), UiRefusal> {
    // Windows may route discord:// to another client. Phoenix forwards a link
    // passed on its command line to the running window.
    #[cfg(windows)]
-   if url.strip_prefix("discord://-/users/").is_some_and(|id| id.parse::<u64>().is_ok()) {
+   if is_page_link(url) {
       return std::env::current_exe()
          .and_then(|exe| std::process::Command::new(exe).arg(url).spawn())
          .map(drop)
-         .map_err(|_| UiRefusal::Failed);
+         .map_err(|err| {
+            log::warn!("open a page link: {err}");
+            UiRefusal::Failed
+         });
    }
    phoenix_ui_desktop::open_url(url).map_err(|err| {
       log::warn!("open URL: {err}");
@@ -2888,8 +2891,36 @@ fn open_url(url: &str) -> Result<(), UiRefusal> {
    })
 }
 
+/// Whether `url` names a page in Discord, like a message or a profile, and
+/// holds nothing else a command line could take another way.
+#[cfg(windows)]
+fn is_page_link(url: &str) -> bool {
+   url.strip_prefix("discord://-/").is_some_and(|page| {
+      !page.is_empty()
+         && page
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"/@-_".contains(&byte))
+   })
+}
+
 /// Opens user `id`'s profile, off the UI thread since opening a URL can pump
 /// window messages.
 pub fn open_profile(id: u64) {
    std::thread::spawn(move || open_url(&format!("discord://-/users/{id}")));
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+   #[test]
+   fn only_plain_page_links_go_to_the_running_discord() {
+      use super::is_page_link;
+
+      assert!(is_page_link("discord://-/users/1"));
+      assert!(is_page_link("discord://-/channels/@me/1/2"));
+      assert!(is_page_link("discord://-/quest-home"));
+      assert!(!is_page_link("discord://-/"));
+      assert!(!is_page_link("discord://-/channels/1/2 --flag"));
+      assert!(!is_page_link("discord://-/users/1\""));
+      assert!(!is_page_link("https://discord.com/channels/1/2"));
+   }
 }

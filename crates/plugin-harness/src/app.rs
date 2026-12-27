@@ -1640,6 +1640,12 @@ impl App {
       }
    }
 
+   /// Whether a plugin has a button mounted in `slot`.
+   #[must_use]
+   pub fn has_button(&self, slot: MountSlot) -> bool {
+      RECORDER.button(slot).is_some()
+   }
+
    /// A new server the account is in, with no channels.
    #[must_use]
    pub fn server(&self) -> Server {
@@ -2632,6 +2638,12 @@ impl Server {
    #[must_use]
    pub fn channel(self) -> Channel {
       Channel(RECORDER.discord(|discord| discord.add_channel(Some(self.0))))
+   }
+
+   /// A post in a new forum in it.
+   #[must_use]
+   pub fn forum_post(self) -> Channel {
+      Channel(RECORDER.discord(|discord| discord.add_forum_post(self.0)))
    }
 
    /// `user` as a member of it, joining them first.

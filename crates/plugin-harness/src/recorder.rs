@@ -967,10 +967,13 @@ impl Platform for Recorder {
    fn started(&self, _first_run: bool, _plugins: &[String]) {}
 
    fn here(&self) -> Here {
-      Here {
-         channel: self.with(|state| state.discord.open().map(|channel| channel.to_string())),
-         ..Here::default()
-      }
+      self.with(|state| {
+         Here {
+            channel: state.discord.open().map(|channel| channel.to_string()),
+            guild: state.discord.open_server().map(|server| server.to_string()),
+            ..Here::default()
+         }
+      })
    }
 
    fn refresh(&self) {}
@@ -1056,7 +1059,10 @@ impl Platform for Recorder {
    fn unmount(&self, id: u64) {
       record(format!("unmount {id:?}"));
       self.free(&format!("button {id}"));
-      self.with(|state| state.icons.retain(|(held, ..)| *held != id));
+      self.with(|state| {
+         state.icons.retain(|(held, ..)| *held != id);
+         state.buttons.retain(|(.., held)| *held != id);
+      });
    }
 
    fn remove_shortcut(&self, id: u64) {

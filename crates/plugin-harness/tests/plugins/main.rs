@@ -49,6 +49,7 @@ mod hide_media;
 mod horizontal_server_list;
 mod ignore_calls;
 mod image_zoom;
+mod jump_to_top;
 mod magnet_links;
 mod member_count;
 mod message_latency;
